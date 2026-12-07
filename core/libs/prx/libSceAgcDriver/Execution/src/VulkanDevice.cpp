@@ -1402,7 +1402,7 @@ struct VulkanDevice::State {
             Graphics::ClearSnapshotCopies(device);
             Graphics::ClearUploadCopies(device);
             Graphics::ClearImageMirrors(device);
-            Graphics::ClearHostImports(device);
+            Graphics::ClearHostImports(device, true);
             patternBuffers.clear();
             repeatedFills.clear();
             workgroupMemory.reset();

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/PipelineInputsPrewarm.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
@@ -80,18 +81,36 @@ bool Driver::VideoOutputRegistered(std::uint32_t handle) {
 void Driver::AttachWindow(const PresentationWindow& window) {
     CheckFailure();
     std::unique_lock replacing(deviceReplacement);
-    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
-    PerformanceTimer timing("Driver.AttachWindow");
-    std::lock_guard lock(GuestMemory::GpuMutex());
-    timing.Mark("gpu_mutex_wait");
-    if (device) {
-        require(device->Window() == nullptr, "a window is already attached to the device");
-        device->PrepareForReplacement();
-        replacedDevices.push_back(device);
-        timing.Mark("device_replacement");
+    if (const auto current = device.Load(); current && PipelineInputsListing()) {
+        require(current->Window() == nullptr, "a window is already attached to the device");
+        RetirePipelineInputs(*current);
     }
-    device = std::make_shared<VulkanDevice>(&window);
-    timing.Mark("vulkan_device_create");
+    std::shared_ptr<VulkanDevice> attached;
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+        PerformanceTimer timing("Driver.AttachWindow");
+        std::lock_guard lock(GuestMemory::GpuMutex());
+        timing.Mark("gpu_mutex_wait");
+        if (device) {
+            require(device->Window() == nullptr, "a window is already attached to the device");
+            device->PrepareForReplacement();
+            replacedDevices.push_back(device);
+            timing.Mark("device_replacement");
+        }
+        attached = std::make_shared<VulkanDevice>(&window);
+        device = attached;
+        timing.Mark("vulkan_device_create");
+    }
+    if (PipelineInputsListing()) {
+        InitializePipelineInputs(attached);
+        if (const auto registry = RegisteredShaders()) {
+            for (const auto& [address, snapshots] : *registry) {
+                for (const auto& snapshot : snapshots) {
+                    if (!DriverOwnedProgram(snapshot->codeAddress)) PrewarmRegisteredPipelineInputs(snapshot, attached);
+                }
+            }
+        }
+    }
 }
 
 void Driver::TracePresent(std::uint32_t width, std::uint32_t height) {
@@ -99,6 +118,8 @@ void Driver::TracePresent(std::uint32_t width, std::uint32_t height) {
 }
 
 void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buffer, const DisplayBuffer* plane, bool opaque, void (*gpuReady)(void*), void* context) {
+    std::unique_lock progressPresent(PipelineInputsPresentationMutex(), std::defer_lock);
+    if (PipelineInputsHolding()) progressPresent.lock();
     if (PerformanceTrace::Configured()) PerformanceTrace::Present(window.width, window.height, device.Load().get());
     PerformanceContext timingContext(window.timing.get());
     PerformanceTimer timing("Driver.Present");

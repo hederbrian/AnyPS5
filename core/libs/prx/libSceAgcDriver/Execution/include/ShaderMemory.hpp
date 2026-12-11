@@ -18,6 +18,7 @@ namespace ShaderRecompiler {
 struct SourceHandle;
 class PreparedShaderInvocation;
 struct SrtWriteStamp;
+struct SrtImageViewIdentity;
 struct SrtGuestWords;
 }
 
@@ -79,6 +80,7 @@ public:
     // ShaderMemory (Regions() stays the union). The spans point into the pages, as Regions()'s do.
     [[nodiscard]] std::vector<ShaderRecompiler::MemoryRegion> TakeRecentRegions();
     // The driver's source handle memo outcomes, for the [capture] line (APS5_PROFILE_DRAW).
+    static bool NormalizeImageView(void* context, std::uint32_t maxArrayLayers, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity& identity);
     static void CountHandleMemo(bool hit);
     struct SupplyCounts {
         std::uint64_t shared, copied, spilled;

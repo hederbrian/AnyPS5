@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/PipelineInputsPrewarm.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "SplitStateAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -427,6 +428,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (device == nullptr) device = std::make_shared<VulkanDevice>();
         localDevice = device;
     }
+    if (!resolving) HoldForPipelineInputsPrewarm(localDevice);
     const auto codeOffset = static_cast<std::size_t>((address - snapshot.codeAddress) / sizeof(std::uint32_t));
     std::array<std::uint32_t, 5> resolved{};
     ResolvedDispatch ahead;
@@ -808,6 +810,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
             }
             timing.Mark("materialize");
+            RecordComputePipelineInput(snapshot, invocation.Request(), captured, *compiledResult);
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -896,6 +899,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (cached) ++groupStats.resolvedHits;
         return;
     }
+    if (compiledResult != nullptr) NoteComputePipelineInputUse(*localDevice, *compiledResult);
     if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
     if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
         const auto ahead = localDevice->ComputePipelineAhead(*compiledResult);

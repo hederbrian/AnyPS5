@@ -623,6 +623,10 @@ SharedPagePool<TPage>& sharedPagePool() {
 
 }
 
+bool ShaderMemory::NormalizeImageView(void* context, std::uint32_t maxArrayLayers, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity& identity) {
+    return normalizeImageView(context, maxArrayLayers, descriptor, identity);
+}
+
 void ShaderMemory::SetWaitedMsProvider(WaitedMsProvider provider) {
     waitedMsProvider.store(provider, std::memory_order_release);
 }
@@ -1353,7 +1357,7 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.unchangedSince = &unchangedSince;
     runtime.supplyWords = &supplyWords;
     runtime.descriptorScope = &descriptorScope;
-    runtime.normalizeImageView = &normalizeImageView;
+    runtime.normalizeImageView = &NormalizeImageView;
     runtime.imageViewGeneration = &imageViewGeneration;
     runtime.snapshotCurrent = &snapshotCurrent;
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;

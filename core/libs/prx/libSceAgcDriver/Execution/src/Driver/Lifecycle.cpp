@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/PipelineInputsPrewarm.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
@@ -250,6 +251,7 @@ void Driver::stop() {
         }
     }
     changed.notify_all();
+    CancelPipelineInputsHold();
     for (auto& [queue, worker] : workers) {
         if (worker.thread.joinable()) worker.thread.join();
     }
@@ -262,6 +264,7 @@ void Driver::stop() {
     DrawFinisher::Get().ReleaseRan();
     StopWorkerSampler();
     CloseRegistrationPreparation();
+    ReportPipelineInputs();
     Graphics::StopPipelineLibraryWorker();
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     Graphics::ReportHostImports();
@@ -492,6 +495,7 @@ void Driver::WaitForPipelineJournal() {
         if (device == nullptr) device = std::make_shared<VulkanDevice>();
         localDevice = device;
     }
+    InitializePipelineInputs(localDevice);
     localDevice->WaitForPipelineJournalReplay();
 }
 

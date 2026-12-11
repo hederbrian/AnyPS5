@@ -956,6 +956,7 @@ struct VulkanDevice::State {
         std::vector<std::byte> dumpFallback;
         std::uint32_t imageIndex = 0;
         bool inFlight = false;
+        bool titlePresent = true;
         // The blit reads the single scaler source, staging or upload objects (not a direct blit
         // from the resident image): the next use of those waits for this slot.
         bool shared = false;
@@ -1233,13 +1234,13 @@ struct VulkanDevice::State {
             slot.dumpRecorded = false;
             WriteFrameDump(slot);
         }
-        if (slot.blitTimed && slot.queries != VK_NULL_HANDLE) {
+        if (slot.titlePresent && slot.blitTimed && slot.queries != VK_NULL_HANDLE) {
             std::uint64_t stamps[2] = {};
             if (DeviceFunction<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(device, slot.queries, 0, 2, sizeof(stamps), stamps, sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && stamps[1] > stamps[0]) {
                 Graphics::Recorder::AddGpuTiming(Graphics::Recorder::CommandClass::PresentBlit, static_cast<double>(stamps[1] - stamps[0]) * properties.limits.timestampPeriod, slot.blitBytes);
             }
         }
-        if (!recorder) return;
+        if (!slot.titlePresent || !recorder) return;
         const auto afterFlip = recorder->NewestSubmitted() - slot.recorderSerial;
         presentCounters.batchesAfterFlip += afterFlip;
         if (auto* frame = PerformanceContext::Current()) frame->NoteRetired(afterFlip, 0, 0);
@@ -3333,8 +3334,9 @@ struct PipelineWaitClockPause {
 };
 }
 
-void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress) {
+void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, bool waitForExisting) {
     std::optional<ComputePipelineKey> key;
+    const auto available = [&] { return waitForExisting ? ComputePipelineReady(shader) : HasComputePipeline(shader); };
     const auto settle = [&](bool failed) {
         if (!key || key->identity.Empty()) return;
         std::lock_guard pipelines(state->computePipelinesMutex);
@@ -3355,12 +3357,12 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             settle(true);
             return;
         }
-        if (HasComputePipeline(shader)) {
+        if (available()) {
             settle(false);
             return;
         }
         const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
-        if (HasComputePipeline(shader)) {
+        if (available()) {
             settle(false);
             return;
         }
@@ -4472,6 +4474,24 @@ bool VulkanDevice::Presentable() const {
     return state->extent.width != 0 && state->extent.height != 0;
 }
 
+bool VulkanDevice::PresentPrewarmStatus(std::uint64_t completed, std::uint64_t total, const char* label) {
+    if (!Presentable() || state->swapchain == VK_NULL_HANDLE || state->imageAcquired || state->queuePending) return false;
+    RetirePresents(state->presentSlots.size());
+    if (state->presentSlots.empty() || state->presentSlots[state->presentCursor].inFlight) return false;
+    const auto titlePresents = presentCounters.presents;
+    const auto recorderPresents = Graphics::Recorder::Presents();
+    const auto text = std::string(label) + " " + std::to_string(completed) + " / " + std::to_string(total);
+    if (!present(state->extent.width, state->extent.height, true, {}, nullptr, nullptr, VK_FILTER_LINEAR,
+            false, false, nullptr, 0, false, nullptr, text)) return false;
+    QueuePresent();
+    const auto titleDelta = presentCounters.presents - titlePresents;
+    const auto recorderDelta = Graphics::Recorder::Presents() - recorderPresents;
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (profile) std::fprintf(stderr, "[pipeline-inputs] progress-present title_delta=%llu recorder_delta=%llu\n",
+        static_cast<unsigned long long>(titleDelta), static_cast<unsigned long long>(recorderDelta));
+    return true;
+}
+
 bool VulkanDevice::PresentClear(std::uint32_t width, std::uint32_t height, bool opaque, const DisplayBuffer* plane) {
     state->presentingGuestFrame = false;
     APS5_LOG_OUT_DEBUG("PresentClear width=%u height=%u opaque=%u", width, height, static_cast<unsigned>(opaque));
@@ -4813,7 +4833,7 @@ bool VulkanDevice::takeScreenshot(bool dumpFrame) {
     return state->nextDumpScreenshot;
 }
 
-bool VulkanDevice::AcquireImage() {
+bool VulkanDevice::AcquireImage(bool countAsTitlePresent) {
     PerformanceTimer timing("Vulkan.Acquire");
     require(state->swapchain != VK_NULL_HANDLE, "device has no swapchain");
     require(state->extent.width != 0 && state->extent.height != 0, "output window is minimized");
@@ -4831,7 +4851,7 @@ bool VulkanDevice::AcquireImage() {
         return false;
     }
     if (acquired == VK_NOT_READY || acquired == VK_TIMEOUT) {
-        ++presentCounters.acquireDrops;
+        if (countAsTitlePresent) ++presentCounters.acquireDrops;
         return false;
     }
     if (acquired != VK_SUBOPTIMAL_KHR) check(acquired, "vkAcquireNextImageKHR");
@@ -4854,7 +4874,8 @@ bool VulkanDevice::AcquireImage() {
     return true;
 }
 
-bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaque, std::span<const std::byte> pixels, const DisplayBuffer* display, const std::shared_ptr<Graphics::StorageTexture>& resident, VkFilter residentFilter, bool dumpFrame, bool residentConvert, const VkClearColorValue* uniform, std::uint32_t residentLayer, bool passthrough, const DisplayBuffer* plane) {
+bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaque, std::span<const std::byte> pixels, const DisplayBuffer* display, const std::shared_ptr<Graphics::StorageTexture>& resident, VkFilter residentFilter, bool dumpFrame, bool residentConvert, const VkClearColorValue* uniform, std::uint32_t residentLayer, bool passthrough, const DisplayBuffer* plane, std::string_view progress) {
+    const bool countAsTitlePresent = progress.empty();
     PerformanceTimer timing("Vulkan.Present");
     APS5_LOG_OUT_DEBUG("present begin width=%u height=%u opaque=%u pixels=%zu", width, height, static_cast<unsigned>(opaque), pixels.size());
     require(state->swapchain != VK_NULL_HANDLE, "device has no swapchain");
@@ -4863,7 +4884,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     require(!state->presentSlots.empty(), "device has no presentation slots");
     // The game path acquired the image before taking GpuMutex (Driver::Present); tests, tools and
     // APS5_SYNC_FLIP=1 acquire here.
-    if (!state->imageAcquired && !AcquireImage()) return false;
+    if (!state->imageAcquired && !AcquireImage(countAsTitlePresent)) return false;
     state->imageAcquired = false;
     const auto index = state->acquiredIndex;
     require(index < state->images.size() && index < state->rendered.size(), "acquired image index is out of range");
@@ -4890,16 +4911,16 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     require(!slot.inFlight, "presentation slot is still in flight");
     slot.dumpFallback = dumpFrame ? std::move(state->nextDumpFallback) : std::vector<std::byte>{};
     state->nextDumpFallback.clear();
-    const bool overlay = PerformanceOverlay::Visible();
+    const bool overlay = countAsTitlePresent && PerformanceOverlay::Visible();
     if (plane != nullptr && state->surfaceColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
         static std::once_flag reported;
         std::call_once(reported, [] { std::fprintf(stderr, "[present] the overlay plane is not composited over an HDR10 presentation\n"); });
         plane = nullptr;
     }
     const auto planeSource = plane != nullptr ? OverlayPlaneSource(graphicsContext(), *plane) : PlaneSource{};
-    const auto systemLayout = SystemOverlayLayout(state->extent);
+    const auto systemLayout = countAsTitlePresent ? SystemOverlayLayout(state->extent) : std::nullopt;
     const bool keyboard = systemLayout.has_value();
-    const auto padStatusLines = PadStatusOverlayLines();
+    const auto padStatusLines = countAsTitlePresent ? PadStatusOverlayLines() : std::optional{std::vector{std::string(progress)}};
     const bool padStatusShown = PadStatusDrawn(padStatusLines.has_value(), keyboard);
     const bool drawsOver = overlay || keyboard || padStatusShown || plane != nullptr;
     if (display != nullptr && resident == nullptr) {
@@ -4923,8 +4944,8 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     check(state->DeviceFunction<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commands, &begin), "vkBeginCommandBuffer");
     APS5_LOG_OUT_DEBUG("Presentation command buffer begin commands=%p image=%p", reinterpret_cast<void*>(commands), reinterpret_cast<void*>(state->images[index]));
     using CommandClass = Graphics::Recorder::CommandClass;
-    slot.blitTimed = Graphics::Recorder::ClassTimingSampled();
-    Graphics::Recorder::CountPresent();
+    slot.blitTimed = countAsTitlePresent && Graphics::Recorder::ClassTimingSampled();
+    if (countAsTitlePresent) Graphics::Recorder::CountPresent();
     if (slot.blitTimed) {
         if (slot.queries == VK_NULL_HANDLE) {
             VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -5131,6 +5152,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
         slot.keptPlane = planeSource.resident;
         slot.imageIndex = index;
         slot.inFlight = true;
+        slot.titlePresent = countAsTitlePresent;
         slot.shared = shared;
         // Only a submitted readback is written after the fence (a failed submit tears the device down).
         slot.dumpRecorded = dumpFrame;
@@ -5139,12 +5161,12 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
         slot.recorderSerial = batchesAtBlit;
         slot.previousSerial = state->lastPresentSerial;
         slot.submittedAt = submittedAt;
-        state->lastPresentSerial = batchesAtBlit;
+        if (countAsTitlePresent) state->lastPresentSerial = batchesAtBlit;
         state->presentCursor = (state->presentCursor + 1) % state->presentSlots.size();
         state->queuePending = true;
-        state->queueGuestFrame = state->presentingGuestFrame;
+        state->queueGuestFrame = countAsTitlePresent && state->presentingGuestFrame;
         state->queueIndex = index;
-        ++presentCounters.presents;
+        if (countAsTitlePresent) ++presentCounters.presents;
         if (upscaled) upscaledPresents.fetch_add(1, std::memory_order_relaxed);
         if (plane != nullptr) ++presentCounters.planes;
         if (auto* frame = PerformanceContext::Current()) {

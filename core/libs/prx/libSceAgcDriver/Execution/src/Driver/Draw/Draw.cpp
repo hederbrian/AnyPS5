@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/PipelineInputsPrewarm.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -484,6 +485,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         if (device == nullptr) device = std::make_shared<VulkanDevice>();
         localDevice = device;
     }
+    if (!gpuLock.owns_lock()) HoldForPipelineInputsPrewarm(localDevice);
     timing.Mark("device_setup");
     phaseTiming.Phase(DrawRowVectors);
 

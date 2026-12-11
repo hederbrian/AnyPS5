@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/PipelineInputsPrewarm.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -1978,31 +1979,40 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         abandon(store, it);
         return nullptr;
     };
+    const bool prewarming = DriverDetail::PipelineInputsPrewarming();
+    const bool replaying = PipelineJournalReplaying();
+    const auto note = [&](bool hit) {
+        if (!prewarming && !replaying) DriverDetail::RecordGraphicsPipelineInput(context, state, vertexInput, resources, shaders, attachmentLayout, hash, hit);
+    };
+    std::shared_ptr<Pipeline> resident;
     std::vector<std::byte> buildKey;
     std::shared_ptr<std::mutex> buildMutex;
     {
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
         bool collision = false;
-        if (auto pipeline = lookup(collision)) {
+        resident = lookup(collision);
+        if (resident) {
             ++store.hits;
             ++store.totals.hits;
             if (storeHash != nullptr) *storeHash = hash;
-            return pipeline;
-        }
-        if (collision) {
-            // A different configuration with the same hash keeps the resident entry; this one stays private.
+        } else if (collision) {
             ++store.uncached;
             ++store.totals.uncached;
-            return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
-        }
-        buildKey.assign(key.begin(), key.end());
-        if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildMutex = found->second.lock();
-        if (!buildMutex) {
-            buildMutex = std::make_shared<std::mutex>();
-            store.builds.insert_or_assign(buildKey, buildMutex);
+        } else {
+            buildKey.assign(key.begin(), key.end());
+            if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildMutex = found->second.lock();
+            if (!buildMutex) {
+                buildMutex = std::make_shared<std::mutex>();
+                store.builds.insert_or_assign(buildKey, buildMutex);
+            }
         }
     }
+    if (resident) {
+        note(true);
+        return resident;
+    }
+    if (!buildMutex) return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
     struct PipelineBuild {
         PipelineStore& store;
         const std::vector<std::byte>& key;
@@ -2017,21 +2027,26 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     {
         std::lock_guard lock(store.mutex);
         bool collision = false;
-        if (auto pipeline = lookup(collision)) {
+        resident = lookup(collision);
+        if (resident) {
             ++store.hits;
             ++store.totals.hits;
             if (storeHash != nullptr) *storeHash = hash;
-            return pipeline;
+        } else {
+            ++store.misses;
+            ++store.totals.misses;
+            noteStoreReturn(store, hash);
         }
-        ++store.misses;
-        ++store.totals.misses;
-        noteStoreReturn(store, hash);
+    }
+    if (resident) {
+        note(false);
+        return resident;
     }
     // Built outside the mutex: a draw that finds its pipeline resident is not held behind another
     // thread's build (the journal replay builds here too), and a device's driver compiles in
     // parallel when several threads build at once.
     auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
-    const bool replaying = PipelineJournalReplaying();
+    note(false);
     {
         std::lock_guard lock(store.mutex);
         if (pipeline->NarrowLibraryKeys() != narrowLibraryKeys) {
@@ -2056,11 +2071,11 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         }
         // A replayed pipeline enters at the least recently used end and never displaces a draw's:
         // the title's own pipelines evict it first, and a full store takes none.
-        if (replaying && store.entries.size() >= storeBound(store)) {
+        if ((replaying || prewarming) && store.entries.size() >= storeBound(store)) {
             if (store.fixedCapacity || store.capacity >= PipelineStore::MaximumEntries) return pipeline;
             store.capacity = std::min(store.capacity * 2u, PipelineStore::MaximumEntries);
         }
-        if (replaying) {
+        if (replaying || prewarming) {
             store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
             store.index[hash] = store.entries.begin();
         } else {
@@ -2080,7 +2095,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         if (storeHash != nullptr && store.index.contains(hash)) *storeHash = hash;
     }
     if (created != nullptr) *created = true;
-    if (PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
+    if (PipelineJournalEnabled() && !replaying && !prewarming && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
     return pipeline;
 }
 
